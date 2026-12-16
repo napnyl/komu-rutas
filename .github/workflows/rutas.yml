@@ -1,5 +1,6 @@
 # Builds the streets of each region and publishes them as a release "<region>-<date>".
-# A region already published today is not repeated. Nothing is deleted: the phones keep using
+# Geofabrik refuses some of GitHub's machines: the regions that fail are launched again, on other
+# machines, up to 8 times. What was published in the last 20 days is not repeated. Nothing is deleted: the phones keep using
 # the release named in Komu's signed list until a new list is published.
 name: Generar rutas
 
@@ -12,6 +13,9 @@ on:
       regiones:
         description: "Solo estas regiones (nombres de Geofabrik, separadas por espacios)"
         default: ""
+      ronda:
+        description: "Vuelta (la acción se relanza sola; dejar en 1)"
+        default: "1"
 
 permissions:
   contents: read
@@ -27,23 +31,28 @@ jobs:
         env:
           OLAS: ${{ inputs.olas }}
           SOLO: ${{ inputs.regiones }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
-          args=(); for o in $OLAS; do args+=(--wave "$o"); done
-          python3 regions.py "$RUNNER_TEMP/index.json" "${args[@]}" > "$RUNNER_TEMP/regiones.txt"
-          python3 - "$RUNNER_TEMP/regiones.txt" >> "$GITHUB_OUTPUT" <<'PY'
-          import json, os, sys
+          for o in $OLAS; do python3 regions.py "$RUNNER_TEMP/index.json" --wave "$o"; done > "$RUNNER_TEMP/regiones.txt"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/hechas.txt"
+          python3 - "$RUNNER_TEMP/regiones.txt" "$RUNNER_TEMP/hechas.txt" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys, time
           only = set(os.environ["SOLO"].split())
+          recent = time.strftime("%Y%m%d", time.gmtime(time.time() - 20 * 86400))
+          done = {t.rsplit("-", 1)[0] for t in open(sys.argv[2]).read().split() if t.rsplit("-", 1)[-1] >= recent}
           rows = [line.split() for line in open(sys.argv[1])]
           out = [{"id": i.replace("/", "_"), "url": u} for i, u in rows if not only or i in only]
-          if not 0 < len(out) <= 256:
-              sys.exit(f"{len(out)} regiones: debe haber entre 1 y 256")
+          out = [r for r in out if r["id"] not in done]
+          if len(out) > 256:
+              sys.exit(f"{len(out)} regiones: el máximo es 256")
           print("regiones=" + json.dumps(out))
           PY
 
   region:
     needs: lista
+    if: needs.lista.outputs.regiones != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     permissions:
@@ -71,11 +80,29 @@ jobs:
       - name: Extracto de Geofabrik
         run: |
           set -euo pipefail
-          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
-          for intento in 1 2 3 4; do
-            curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/region.osm.pbf" "$URL" \
-              && python3 geofabrik.py check "$RUNNER_TEMP/region.osm.pbf" "$URL" && exit 0
-            sleep 120
+          # Goes on where it was cut. A machine that Geofabrik refuses 4 times in a row gives up.
+          bajar() {
+            local rechazos=0 salida
+            for _ in $(seq 1 40); do
+              salida=0
+              curl -sfL -C - --connect-timeout 30 --speed-limit 50000 --speed-time 60 -o "$2" "$1" || salida=$?
+              [ "$salida" = 0 ] && return 0
+              echo "curl: $salida ($(stat -c %s "$2" 2>/dev/null || echo 0) bytes)"
+              if [ "$salida" = 7 ]; then rechazos=$((rechazos + 1)); else rechazos=0; fi
+              [ "$rechazos" -lt 4 ] || return 1
+              sleep 20
+            done
+            return 1
+          }
+          bajar https://download.geofabrik.de/asia/china.poly "$RUNNER_TEMP/china.poly"
+          for _ in 1 2 3 4 5 6; do
+            [ -f "$RUNNER_TEMP/listo" ] || bajar "$URL" "$RUNNER_TEMP/region.osm.pbf"
+            touch "$RUNNER_TEMP/listo"; salida=0
+            python3 geofabrik.py check "$RUNNER_TEMP/region.osm.pbf" "$URL" || salida=$?
+            [ "$salida" != 0 ] || exit 0
+            # 2: Geofabrik changed it while it downloaded. 1: the .md5 could not be read; keep the file.
+            [ "$salida" != 2 ] || rm -f "$RUNNER_TEMP/region.osm.pbf" "$RUNNER_TEMP/listo"
+            sleep 60
           done
           exit 1
       - name: Construir
@@ -90,9 +117,28 @@ jobs:
           shopt -s nullglob
           for d in "$RUNNER_TEMP"/out/*/; do
             tag="$(basename "$d")"
-            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "$tag ya existe"; continue; fi
+            case "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" in
+              false) echo "$tag ya existe"; continue ;;
+              true) gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes ;;      # left half uploaded by a run that was cut
+            esac
             # Published only once every file is up.
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --title "$tag" \
               --notes "Calles de \`$ID\`. © colaboradores de OpenStreetMap, ODbL 1.0. Extracto: $URL" "$d"*
             gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
           done
+
+  repetir:
+    needs: [lista, region]
+    if: ${{ !cancelled() && needs.region.result == 'failure' && fromJSON(inputs.ronda) < 8 }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write         # only to launch this same action again
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          OLAS: ${{ inputs.olas }}
+          SOLO: ${{ inputs.regiones }}
+          RONDA: ${{ inputs.ronda }}
+        run: |
+          sleep 600
+          gh workflow run rutas.yml --repo "$GITHUB_REPOSITORY" -f olas="$OLAS" -f regiones="$SOLO" -f ronda="$((RONDA + 1))"
