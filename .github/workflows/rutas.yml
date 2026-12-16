@@ -1,6 +1,6 @@
 # Builds the streets of each region and publishes them as a release "<region>-<date>".
 # Geofabrik refuses some of GitHub's machines: the regions that fail are launched again, on other
-# machines, up to 8 times. What was published in the last 20 days is not repeated. Nothing is deleted: the phones keep using
+# machines, up to 12 times. What was published in the last 20 days is not repeated. Nothing is deleted: the phones keep using
 # the release named in Komu's signed list until a new list is published.
 name: Generar rutas
 
@@ -129,7 +129,7 @@ jobs:
 
   repetir:
     needs: [lista, region]
-    if: ${{ !cancelled() && needs.region.result == 'failure' && fromJSON(inputs.ronda) < 8 }}
+    if: ${{ !cancelled() && (needs.lista.result == 'failure' || needs.region.result == 'failure') && fromJSON(inputs.ronda) < 12 }}
     runs-on: ubuntu-latest
     permissions:
       actions: write         # only to launch this same action again
@@ -140,5 +140,5 @@ jobs:
           SOLO: ${{ inputs.regiones }}
           RONDA: ${{ inputs.ronda }}
         run: |
-          sleep 600
+          sleep 300
           gh workflow run rutas.yml --repo "$GITHUB_REPOSITORY" -f olas="$OLAS" -f regiones="$SOLO" -f ronda="$((RONDA + 1))"
