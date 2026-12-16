@@ -1,0 +1,98 @@
+# Builds the streets of each region and publishes them as a release "<region>-<date>".
+# A region already published today is not repeated. Nothing is deleted: the phones keep using
+# the release named in Komu's signed list until a new list is published.
+name: Generar rutas
+
+on:
+  workflow_dispatch:
+    inputs:
+      olas:
+        description: "Olas (1 a 4, separadas por espacios)"
+        default: "1 2"
+      regiones:
+        description: "Solo estas regiones (nombres de Geofabrik, separadas por espacios)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  lista:
+    runs-on: ubuntu-latest
+    outputs:
+      regiones: ${{ steps.lista.outputs.regiones }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: lista
+        env:
+          OLAS: ${{ inputs.olas }}
+          SOLO: ${{ inputs.regiones }}
+        run: |
+          set -euo pipefail
+          curl -sfL --retry 5 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
+          args=(); for o in $OLAS; do args+=(--wave "$o"); done
+          python3 regions.py "$RUNNER_TEMP/index.json" "${args[@]}" > "$RUNNER_TEMP/regiones.txt"
+          python3 - "$RUNNER_TEMP/regiones.txt" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          only = set(os.environ["SOLO"].split())
+          rows = [line.split() for line in open(sys.argv[1])]
+          out = [{"id": i.replace("/", "_"), "url": u} for i, u in rows if not only or i in only]
+          if not 0 < len(out) <= 256:
+              sys.exit(f"{len(out)} regiones: debe haber entre 1 y 256")
+          print("regiones=" + json.dumps(out))
+          PY
+
+  region:
+    needs: lista
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write        # only to create the release
+    strategy:
+      fail-fast: false
+      max-parallel: 8        # gentle with Geofabrik
+      matrix:
+        region: ${{ fromJSON(needs.lista.outputs.regiones) }}
+    name: ${{ matrix.region.id }}
+    env:
+      ID: ${{ matrix.region.id }}
+      URL: ${{ matrix.region.url }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Herramientas
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --only-binary :all: pyvalhalla==3.9.3
+          df -h /
+      - name: Extracto de Geofabrik
+        run: |
+          set -euo pipefail
+          curl -sfL --retry 5 -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
+          for intento in 1 2 3 4; do
+            curl -sfL --retry 5 --retry-delay 30 -o "$RUNNER_TEMP/region.osm.pbf" "$URL" \
+              && python3 geofabrik.py check "$RUNNER_TEMP/region.osm.pbf" "$URL" && exit 0
+            sleep 120
+          done
+          exit 1
+      - name: Construir
+        run: |
+          set -euo pipefail
+          KOMU_RUTAS_TMP="$RUNNER_TEMP" "$RUNNER_TEMP/venv/bin/python" build_routes.py build \
+            "$RUNNER_TEMP/region.osm.pbf" "$RUNNER_TEMP/out" --id "$ID" --exclude "$RUNNER_TEMP/china.poly"
+          ls -l "$RUNNER_TEMP"/out/* || true
+      - name: Publicar
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for d in "$RUNNER_TEMP"/out/*/; do
+            tag="$(basename "$d")"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "$tag ya existe"; continue; fi
+            # Published only once every file is up.
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --title "$tag" \
+              --notes "Calles de \`$ID\`. © colaboradores de OpenStreetMap, ODbL 1.0. Extracto: $URL" "$d"*
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          done
