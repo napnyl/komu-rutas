@@ -22,14 +22,14 @@ jobs:
     outputs:
       regiones: ${{ steps.lista.outputs.regiones }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: lista
         env:
           OLAS: ${{ inputs.olas }}
           SOLO: ${{ inputs.regiones }}
         run: |
           set -euo pipefail
-          curl -sfL --retry 5 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
+          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
           args=(); for o in $OLAS; do args+=(--wave "$o"); done
           python3 regions.py "$RUNNER_TEMP/index.json" "${args[@]}" > "$RUNNER_TEMP/regiones.txt"
           python3 - "$RUNNER_TEMP/regiones.txt" >> "$GITHUB_OUTPUT" <<'PY'
@@ -59,7 +59,7 @@ jobs:
       URL: ${{ matrix.region.url }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Herramientas
         run: |
           set -euo pipefail
@@ -71,9 +71,9 @@ jobs:
       - name: Extracto de Geofabrik
         run: |
           set -euo pipefail
-          curl -sfL --retry 5 -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
+          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
           for intento in 1 2 3 4; do
-            curl -sfL --retry 5 --retry-delay 30 -o "$RUNNER_TEMP/region.osm.pbf" "$URL" \
+            curl -sfL --retry 8 --retry-delay 30 --retry-all-errors -o "$RUNNER_TEMP/region.osm.pbf" "$URL" \
               && python3 geofabrik.py check "$RUNNER_TEMP/region.osm.pbf" "$URL" && exit 0
             sleep 120
           done
