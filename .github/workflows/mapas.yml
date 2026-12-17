@@ -48,7 +48,9 @@ jobs:
           set -euo pipefail
           TANDA="${TANDA:-$(date -u +%Y%m)}"
           [[ "$TANDA" =~ ^[0-9]{6}$ ]]
-          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
+          # Geofabrik refuses some machines: then the copy kept here is used (countries hardly ever change).
+          curl -sfL --connect-timeout 20 --retry 2 --retry-delay 10 --retry-all-errors --max-time 120 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json \
+            || cp copia/indice-geofabrik.json "$RUNNER_TEMP/index.json"
           for o in $OLAS; do python3 regions.py "$RUNNER_TEMP/index.json" --wave "$o"; done > "$RUNNER_TEMP/regiones.txt"
           PARTES="partes-mapas-$TANDA"
           gh release view "$PARTES" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
@@ -111,7 +113,7 @@ jobs:
       contents: write        # only to publish the maps
     env:
       TANDA: ${{ needs.lista.outputs.tanda }}
-      # SHA-256 of Geofabrik's asia/china.poly, looked at on 2026-12-09. If it changes, look at it and update this.
+      # SHA-256 of the copy of Geofabrik's asia/china.poly, looked at on 2026-12-09.
       CHINA_POLY_SHA256: c8b52c737100026700c6503c0a09169f455d83db565e341af9ac0e8e073cf8eb
     steps:
       - uses: actions/checkout@v5
@@ -119,8 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /opt/hostedtoolcache /usr/local/.ghcup
-          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
-          echo "$CHINA_POLY_SHA256  $RUNNER_TEMP/china.poly" | sha256sum -c -
+          echo "$CHINA_POLY_SHA256  copia/china.poly" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/partes" "$RUNNER_TEMP/bajada"
           PARTES="partes-mapas-$TANDA"
           for a in $(gh release view "$PARTES" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
@@ -133,7 +134,7 @@ jobs:
       - name: Unir
         run: |
           set -euo pipefail
-          python3 build_tiles.py finalize "$RUNNER_TEMP/mapas" "$RUNNER_TEMP"/partes/*/ --exclude "$RUNNER_TEMP/china.poly"
+          python3 build_tiles.py finalize "$RUNNER_TEMP/mapas" "$RUNNER_TEMP"/partes/*/ --exclude copia/china.poly
           rm -rf "$RUNNER_TEMP/partes"
           mkdir "$RUNNER_TEMP/salida" && cd "$RUNNER_TEMP/salida"
           # A release takes files up to 2 GB.

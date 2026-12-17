@@ -34,7 +34,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
+          # Geofabrik refuses some machines: then the copy kept here is used (countries hardly ever change).
+          curl -sfL --connect-timeout 20 --retry 2 --retry-delay 10 --retry-all-errors --max-time 120 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json \
+            || cp copia/indice-geofabrik.json "$RUNNER_TEMP/index.json"
           for o in $OLAS; do python3 regions.py "$RUNNER_TEMP/index.json" --wave "$o"; done > "$RUNNER_TEMP/regiones.txt"
           gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/hechas.txt"
           python3 - "$RUNNER_TEMP/regiones.txt" "$RUNNER_TEMP/hechas.txt" >> "$GITHUB_OUTPUT" <<'PY'
