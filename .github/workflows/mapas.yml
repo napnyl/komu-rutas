@@ -1,0 +1,166 @@
+# Builds the maps of every country (streets to look at, hospitals, parks, names).
+# Each region is kept in the release "partes-mapas-<month>"; when none is missing they are joined
+# and published as "mapas-<month>", which Komu signs and copies to its own server.
+# Geofabrik refuses some of GitHub's machines: what fails is launched again, up to 12 times.
+name: Generar mapas
+
+on:
+  schedule:
+    - cron: "0 6 1 * *"      # 1st of each month
+  workflow_dispatch:
+    inputs:
+      olas:
+        description: "Olas (1 a 4, separadas por espacios)"
+        default: "1 2 3 4"
+      regiones:
+        description: "Prueba: solo estas regiones (no publica los mapas, solo una prueba)"
+        default: ""
+      tanda:
+        description: "Mes (AAAAMM; vacío = este mes)"
+        default: ""
+      ronda:
+        description: "Vuelta (la acción se relanza sola; dejar en 1)"
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  OLAS: ${{ inputs.olas || '1 2 3 4' }}
+  SOLO: ${{ inputs.regiones }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  lista:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write        # only to create the release that keeps the parts
+    outputs:
+      regiones: ${{ steps.lista.outputs.regiones }}
+      quedan: ${{ steps.lista.outputs.quedan }}
+      tanda: ${{ steps.lista.outputs.tanda }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: lista
+        env:
+          TANDA: ${{ inputs.tanda }}
+        run: |
+          set -euo pipefail
+          TANDA="${TANDA:-$(date -u +%Y%m)}"
+          [[ "$TANDA" =~ ^[0-9]{6}$ ]]
+          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors --speed-limit 100000 --speed-time 60 -o "$RUNNER_TEMP/index.json" https://download.geofabrik.de/index-v1-nogeom.json
+          for o in $OLAS; do python3 regions.py "$RUNNER_TEMP/index.json" --wave "$o"; done > "$RUNNER_TEMP/regiones.txt"
+          PARTES="partes-mapas-$TANDA"
+          gh release view "$PARTES" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$PARTES" --repo "$GITHUB_REPOSITORY" --prerelease --title "$PARTES" \
+                 --notes "Archivos intermedios de los mapas. © colaboradores de OpenStreetMap, ODbL 1.0."
+          gh release view "$PARTES" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' > "$RUNNER_TEMP/hechas.txt"
+          echo "tanda=$TANDA" >> "$GITHUB_OUTPUT"
+          python3 - "$RUNNER_TEMP/regiones.txt" "$RUNNER_TEMP/hechas.txt" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, sys
+          only = set(os.environ["SOLO"].split())
+          done = {n.removesuffix(".tar.zst") for n in open(sys.argv[2]).read().split()}
+          rows = [line.split() for line in open(sys.argv[1])]
+          out = [{"id": i.replace("/", "_"), "url": u} for i, u in rows if not only or i in only]
+          out = [r for r in out if r["id"] not in done]
+          print("regiones=" + json.dumps(out[:250]))      # GitHub takes 256 jobs at most; the rest go in the next round
+          print("quedan=" + ("si" if len(out) > 250 else "no"))
+          PY
+
+  region:
+    needs: lista
+    if: needs.lista.outputs.regiones != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write        # only to add its part to the release
+    strategy:
+      fail-fast: false
+      max-parallel: 8        # gentle with Geofabrik
+      matrix:
+        region: ${{ fromJSON(needs.lista.outputs.regiones) }}
+    name: ${{ matrix.region.id }}
+    env:
+      ID: ${{ matrix.region.id }}
+      URL: ${{ matrix.region.url }}
+      PARTES: partes-mapas-${{ needs.lista.outputs.tanda }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Herramientas
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool zstd
+      - name: Extracto de Geofabrik
+        run: bash extracto.sh "$URL" "$RUNNER_TEMP/region.osm.pbf"
+      - name: Construir
+        run: |
+          set -euo pipefail
+          TMPDIR="$RUNNER_TEMP" python3 build_tiles.py extract "$RUNNER_TEMP/region.osm.pbf" "$RUNNER_TEMP/partes/$ID"
+          tar -C "$RUNNER_TEMP/partes" -c "$ID" | zstd -q -T0 -10 -o "$RUNNER_TEMP/$ID.tar.zst"
+          ls -l "$RUNNER_TEMP/$ID.tar.zst"
+      - name: Guardar
+        run: gh release upload "$PARTES" "$RUNNER_TEMP/$ID.tar.zst" --repo "$GITHUB_REPOSITORY" --clobber
+
+  unir:
+    needs: [lista, region]
+    if: ${{ !cancelled() && needs.lista.result == 'success' && needs.lista.outputs.quedan == 'no' && (needs.region.result == 'success' || needs.region.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write        # only to publish the maps
+    env:
+      TANDA: ${{ needs.lista.outputs.tanda }}
+      # SHA-256 of Geofabrik's asia/china.poly, looked at on 2026-12-09. If it changes, look at it and update this.
+      CHINA_POLY_SHA256: c8b52c737100026700c6503c0a09169f455d83db565e341af9ac0e8e073cf8eb
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reunir las partes
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift /opt/ghc /opt/hostedtoolcache /usr/local/.ghcup
+          curl -sfL --retry 8 --retry-delay 30 --retry-all-errors -o "$RUNNER_TEMP/china.poly" https://download.geofabrik.de/asia/china.poly
+          echo "$CHINA_POLY_SHA256  $RUNNER_TEMP/china.poly" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/partes" "$RUNNER_TEMP/bajada"
+          PARTES="partes-mapas-$TANDA"
+          for a in $(gh release view "$PARTES" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+            gh release download "$PARTES" --repo "$GITHUB_REPOSITORY" --pattern "$a" --dir "$RUNNER_TEMP/bajada"
+            zstd -dcq "$RUNNER_TEMP/bajada/$a" | tar -x -C "$RUNNER_TEMP/partes"
+            rm "$RUNNER_TEMP/bajada/$a"
+          done
+          ls "$RUNNER_TEMP/partes" | wc -l
+          df -h /
+      - name: Unir
+        run: |
+          set -euo pipefail
+          python3 build_tiles.py finalize "$RUNNER_TEMP/mapas" "$RUNNER_TEMP"/partes/*/ --exclude "$RUNNER_TEMP/china.poly"
+          rm -rf "$RUNNER_TEMP/partes"
+          mkdir "$RUNNER_TEMP/salida" && cd "$RUNNER_TEMP/salida"
+          # A release takes files up to 2 GB.
+          tar -C "$RUNNER_TEMP/mapas" --exclude .hashes.json -c v2 | split -b 1900M -d - mapas.tar.
+          sha256sum mapas.tar.* > mapas.sha256
+          cat mapas.sha256; ls -l
+      - name: Publicar
+        run: |
+          set -euo pipefail
+          TAG="mapas-$TANDA"; [ -z "$SOLO" ] || TAG="prueba-mapas-$TANDA"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag       # an earlier one of the same month
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "$TAG" \
+            --notes "Mapas de Komu. © colaboradores de OpenStreetMap, ODbL 1.0." "$RUNNER_TEMP"/salida/*
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  repetir:
+    needs: [lista, region]
+    if: ${{ !cancelled() && (needs.lista.result == 'failure' || needs.region.result == 'failure' || needs.lista.outputs.quedan == 'si') && fromJSON(inputs.ronda || '1') < 12 }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write         # only to launch this same action again
+    steps:
+      - env:
+          RONDA: ${{ inputs.ronda || '1' }}
+          TANDA: ${{ needs.lista.outputs.tanda || inputs.tanda }}
+        run: |
+          sleep 300
+          gh workflow run mapas.yml --repo "$GITHUB_REPOSITORY" -f olas="$OLAS" -f regiones="$SOLO" -f tanda="$TANDA" -f ronda="$((RONDA + 1))"
