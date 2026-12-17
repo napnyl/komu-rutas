@@ -13,7 +13,8 @@ minutes); the United States is split into states.
 """
 import argparse, json
 
-EXCLUDED = {"china"}          # Komu is not offered in China
+EXCLUDED = {"china",           # Komu is not offered in China
+            "ile-de-clipperton"}  # nobody lives there and it has no streets: nothing to build
 # Geofabrik groups that duplicate their member countries
 SKIP = {"sea", "alps", "dach", "britain-and-ireland", "great-britain", "south-africa-and-lesotho"}
 # Too big for one hosted job (cut off at 60 min): use their children instead
